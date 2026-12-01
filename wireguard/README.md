@@ -9,8 +9,8 @@ Ubuntu 上一鍵安裝 WireGuard Server，直接為每台裝置產出獨立的 C
 在 Server 執行：
 
 ```bash
-curl -fLO https://raw.githubusercontent.com/siumx/wireguard-setup/main/wireguard-setup.sh
-sudo bash wireguard-setup.sh
+curl -fLO https://raw.githubusercontent.com/siumx/script/main/wireguard/setup.sh
+sudo bash setup.sh
 ```
 
 首次執行（沒有 `/etc/wireguard/wg0.conf`）會：
