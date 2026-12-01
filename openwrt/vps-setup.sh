@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # GCP Debian 12：系統底層、sing-box 主線 Reality、後備 WS。
 # 後備線只聽 127.0.0.1，不明文對外。TLS 由 Cloudflare Tunnel 在邊緣終止。
-# 在 VPS 上執行：sudo bash vps-debian-base.sh
+# 在 VPS 上執行：sudo bash vps-setup.sh
 # 重跑會沿用已生成的 UUID、Reality 金鑰、short_id、WebSocket 路徑。
-# 要換金鑰，先刪除 /root/sing-box-credentials.env 再執行。
+# 若 /root/sing-box-credentials.env 已存在，可選擇刪除它並重新生成全部憑證。
+# 目標站、線路 1 名稱和線路 2 域名會留著。客戶端 txt、client-reality.json、client-ws.json 每次都會重寫。
 set -euo pipefail
 umask 077
 
-CREDENTIALS=/root/sing-box-credentials.env
-CLIENT_INFO=/root/sing-box-client.txt
+CREDENTIALS="/root/sing-box-credentials.env"
+CLIENT_INFO="/root/sing-box-client.txt"
+CLIENT_VLESS="/root/client-reality.json"
+CLIENT_WS="/root/client-ws.json"
 DEFAULT_DEST=www.microsoft.com
 
 normalize_host() {
@@ -17,6 +20,12 @@ normalize_host() {
 
 valid_host() {
   [[ "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]
+}
+
+fetch_vps_ip() {
+  curl -fsS --max-time 5 -H "Metadata-Flavor: Google" \
+    http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip \
+    2>/dev/null | tr -d '[:space:]' || true
 }
 
 cred_get() {
@@ -50,8 +59,36 @@ fi
 
 # ========== Step: 確認是互動終端 ==========
 if [[ ! -t 0 ]]; then
-  echo "需要在終端執行，因為要讀取目標站和後備域名。" >&2
+  echo "需要在終端執行，因為要讀取目標站和兩條線路的域名。" >&2
   exit 1
+fi
+
+# ========== Step: 已有憑證時可整份刪除 ==========
+# 目標站和兩條線路的域名寫回，後面的提問才有原值。其餘憑證由後面的生成步驟重做。
+if [[ -f "${CREDENTIALS}" ]]; then
+  while true; do
+    read -r -p "刪除 ${CREDENTIALS} 並重新生成 UUID、金鑰、short_id、WebSocket 路徑？[y/N] " rotate_input
+    case "${rotate_input}" in
+      y|Y)
+        saved_dest="$(cred_get REALITY_DEST)"
+        saved_server="$(cred_get REALITY_SERVER)"
+        saved_domain="$(cred_get BACKUP_DOMAIN)"
+        rm -f "${CREDENTIALS}"
+        [[ -n "${saved_dest}" ]] && cred_upsert REALITY_DEST "${saved_dest}"
+        [[ -n "${saved_server}" ]] && cred_upsert REALITY_SERVER "${saved_server}"
+        [[ -n "${saved_domain}" ]] && cred_upsert BACKUP_DOMAIN "${saved_domain}"
+        echo "已刪除憑證檔。將重新生成 UUID、Reality 金鑰、short_id、WebSocket 路徑。"
+        break
+        ;;
+      n|N|"")
+        echo "沿用已有憑證。"
+        break
+        ;;
+      *)
+        echo "請輸入 y 或 n。"
+        ;;
+    esac
+  done
 fi
 
 # ========== Step: 讀取 Reality 目標站 ==========
@@ -68,18 +105,73 @@ done
 cred_upsert REALITY_DEST "${REALITY_DEST}"
 echo "Reality 目標站：${REALITY_DEST}"
 
-# ========== Step: 讀取後備域名 ==========
+# ========== Step: 讀取線路 1 的客戶端位址 ==========
+# 留空使用 VPS IP。已記住時直接按 Enter 沿用；輸入 clear 會重新取 IP。SNI 仍是上面的目標站。
+VPS_IP=""
+last_server="$(cred_get REALITY_SERVER)"
+while true; do
+  if [[ -n "${last_server}" ]]; then
+    read -r -p "線路1 - reality: [${last_server}]（clear 重新取得 IP） " server_input
+  else
+    read -r -p "線路1 - reality:（留空使用 IP） " server_input
+  fi
+  server_input="$(normalize_host "${server_input}")"
+  if [[ "${server_input}" == "clear" ]]; then
+    if [[ -z "${last_server}" ]]; then
+      echo "沒有已記住的線路1。"
+      continue
+    fi
+    VPS_IP="$(fetch_vps_ip)"
+    if [[ -z "${VPS_IP}" ]]; then
+      echo "讀不到 GCP 外網 IP。"
+      continue
+    fi
+    REALITY_SERVER="${VPS_IP}"
+    break
+  fi
+  if [[ -z "${server_input}" && -n "${last_server}" ]]; then
+    REALITY_SERVER="${last_server}"
+    break
+  fi
+  if [[ -z "${server_input}" ]]; then
+    VPS_IP="$(fetch_vps_ip)"
+    if [[ -z "${VPS_IP}" ]]; then
+      echo "讀不到 GCP 外網 IP。"
+      continue
+    fi
+    REALITY_SERVER="${VPS_IP}"
+    break
+  fi
+  REALITY_SERVER="${server_input}"
+  if ! valid_host "${REALITY_SERVER}"; then
+    if [[ -n "${last_server}" ]]; then
+      echo "主機名不合法。直接按 Enter 沿用 ${last_server}，輸入 clear 重新取得 IP。"
+    else
+      echo "主機名不合法。直接按 Enter 會使用 VPS IP。"
+    fi
+    continue
+  fi
+  if [[ "${REALITY_SERVER}" == "${REALITY_DEST}" ]]; then
+    echo "線路1 - reality 不能和 Reality 目標站相同。"
+    continue
+  fi
+  break
+done
+cred_upsert REALITY_SERVER "${REALITY_SERVER}"
+echo "線路1 - reality：${REALITY_SERVER}"
+
+# ========== Step: 讀取線路 2 的域名 ==========
 last_domain="$(cred_get BACKUP_DOMAIN)"
 while true; do
   if [[ -n "${last_domain}" ]]; then
-    read -r -p "後備域名 [${last_domain}]: " domain_input
+    read -r -p "線路2 - ws: [${last_domain}] " domain_input
     BACKUP_DOMAIN="$(normalize_host "${domain_input:-${last_domain}}")"
   else
-    read -r -p "後備域名: " domain_input
+    read -r -p "線路2 - ws: " domain_input
     BACKUP_DOMAIN="$(normalize_host "${domain_input}")"
   fi
   if [[ -z "${BACKUP_DOMAIN}" ]]; then
-    echo "後備域名不能為空。"
+    echo "線路2 - ws 不能為空。"
     continue
   fi
   if ! valid_host "${BACKUP_DOMAIN}"; then
@@ -87,13 +179,17 @@ while true; do
     continue
   fi
   if [[ "${BACKUP_DOMAIN}" == "${REALITY_DEST}" ]]; then
-    echo "後備域名不能和 Reality 目標站相同。"
+    echo "線路2 - ws 不能和 Reality 目標站相同。"
+    continue
+  fi
+  if [[ "${BACKUP_DOMAIN}" == "${REALITY_SERVER}" ]]; then
+    echo "線路2 - ws 不能和線路1 - reality 相同。"
     continue
   fi
   break
 done
 cred_upsert BACKUP_DOMAIN "${BACKUP_DOMAIN}"
-echo "後備域名：${BACKUP_DOMAIN}"
+echo "線路2 - ws：${BACKUP_DOMAIN}"
 echo "這是 Cloudflare Public Hostname。VPS 上的後備線不使用憑證。"
 
 # ========== Step: 更新系統套件 ==========
@@ -306,12 +402,13 @@ fi
 systemctl --no-pager --full status sing-box
 
 # ========== Step: 輸出客戶端參數 ==========
-VPS_IP="$(curl -fsS --max-time 5 -H "Metadata-Flavor: Google" \
-  http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip \
-  || true)"
+if [[ -z "${VPS_IP}" ]]; then
+  VPS_IP="$(fetch_vps_ip)"
+fi
 cat > "${CLIENT_INFO}" <<EOF
 主線 A
-  地址: ${VPS_IP:-（讀不到 GCP 外網 IP，請自行填）}
+  地址: ${REALITY_SERVER}
+  灰雲 A 記錄指向: ${VPS_IP:-（讀不到 GCP 外網 IP，請自行填）}
   埠: 443
   UUID: ${UUID}
   flow: xtls-rprx-vision
@@ -328,6 +425,7 @@ cat > "${CLIENT_INFO}" <<EOF
   TLS: 開（客戶端連 Cloudflare，VPS 這端沒有 TLS）
   SNI: ${BACKUP_DOMAIN}
   uTLS 指紋: random
+  packet encoding: xudp
   WebSocket 路徑: ${WS_PATH}
   cloudflared 來源: http://127.0.0.1:8443
 
@@ -336,10 +434,70 @@ cat > "${CLIENT_INFO}" <<EOF
   /etc/sing-box/config.json
 EOF
 chmod 600 "${CLIENT_INFO}"
+cat > "${CLIENT_VLESS}" <<EOF
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    { "type": "mixed", "listen": "0.0.0.0", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "${REALITY_SERVER}",
+      "server_port": 443,
+      "uuid": "${UUID}",
+      "flow": "xtls-rprx-vision",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "${REALITY_DEST}",
+        "utls": { "enabled": true, "fingerprint": "random" },
+        "reality": {
+          "enabled": true,
+          "public_key": "${PUBLIC_KEY}",
+          "short_id": "${SHORT_ID}"
+        }
+      }
+    }
+  ]
+}
+EOF
+cat > "${CLIENT_WS}" <<EOF
+{
+  "log": { "level": "info", "timestamp": true },
+  "inbounds": [
+    { "type": "mixed", "listen": "0.0.0.0", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "${BACKUP_DOMAIN}",
+      "server_port": 443,
+      "uuid": "${UUID}",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "${BACKUP_DOMAIN}",
+        "utls": { "enabled": true, "fingerprint": "random" }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "${WS_PATH}"
+      }
+    }
+  ]
+}
+EOF
+chmod 600 "${CLIENT_VLESS}" "${CLIENT_WS}"
 echo
 cat "${CLIENT_INFO}"
 echo
 echo "客戶端參數已寫入 ${CLIENT_INFO}"
+echo "主線測試已寫入 ${CLIENT_VLESS}"
+echo "後備測試已寫入 ${CLIENT_WS}"
+echo "兩份都聽 2080。複製回本機的 openwrt/ 後分開掛載，不要同時用同一個埠。"
 echo "SSH 設定沒有修改。目前為："
 sshd -T 2>/dev/null | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin) ' || true
 if [[ -f /var/run/reboot-required ]]; then
