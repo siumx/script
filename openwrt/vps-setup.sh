@@ -415,7 +415,7 @@ cat > "${CLIENT_INFO}" <<EOF
   SNI: ${REALITY_DEST}
   Reality 公鑰: ${PUBLIC_KEY}
   short_id: ${SHORT_ID}
-  uTLS 指紋: random
+  uTLS 指紋: chrome
   packet encoding: xudp
 
 後備 B
@@ -424,10 +424,51 @@ cat > "${CLIENT_INFO}" <<EOF
   UUID: ${UUID}
   TLS: 開（客戶端連 Cloudflare，VPS 這端沒有 TLS）
   SNI: ${BACKUP_DOMAIN}
-  uTLS 指紋: random
+  uTLS 指紋: chrome
   packet encoding: xudp
   WebSocket 路徑: ${WS_PATH}
   cloudflared 來源: http://127.0.0.1:8443
+
+#vim /etc/config/homeproxy 修改config區塊
+config homeproxy 'config'
+	option main_node 'urltest'
+	option main_udp_node 'same'
+	option dns_server '1.1.1.1'
+	option routing_mode 'gfwlist'
+	option proxy_mode 'redirect_tproxy'
+	option ipv6_support '0'
+	option log_level 'warn'
+	list main_urltest_nodes 'pri'
+	list main_urltest_nodes 'sec'
+
+#vim /etc/config/homeproxy 新增node區塊
+config node 'pri'
+	option label 'pri'
+	option type 'vless'
+	option address '${REALITY_SERVER}'
+	option port '443'
+	option uuid '${UUID}'
+	option vless_flow 'xtls-rprx-vision'
+	option packet_encoding 'xudp'
+	option tls '1'
+	option tls_sni '${REALITY_DEST}'
+	option tls_utls 'chrome'
+	option tls_reality '1'
+	option tls_reality_public_key '${PUBLIC_KEY}'
+	option tls_reality_short_id '${SHORT_ID}'
+
+config node 'sec'
+	option label 'sec'
+	option type 'vless'
+	option address '${BACKUP_DOMAIN}'
+	option port '443'
+	option uuid '${UUID}'
+	option transport 'ws'
+	option ws_path '${WS_PATH}'
+	option packet_encoding 'xudp'
+	option tls '1'
+	option tls_sni '${BACKUP_DOMAIN}'
+	option tls_utls 'chrome'
 
 私鑰不在這個檔。伺服器私鑰在：
   ${CREDENTIALS}
@@ -452,7 +493,7 @@ cat > "${CLIENT_VLESS}" <<EOF
       "tls": {
         "enabled": true,
         "server_name": "${REALITY_DEST}",
-        "utls": { "enabled": true, "fingerprint": "random" },
+        "utls": { "enabled": true, "fingerprint": "chrome" },
         "reality": {
           "enabled": true,
           "public_key": "${PUBLIC_KEY}",
@@ -480,7 +521,7 @@ cat > "${CLIENT_WS}" <<EOF
       "tls": {
         "enabled": true,
         "server_name": "${BACKUP_DOMAIN}",
-        "utls": { "enabled": true, "fingerprint": "random" }
+        "utls": { "enabled": true, "fingerprint": "chrome" }
       },
       "transport": {
         "type": "ws",
